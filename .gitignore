@@ -12,3 +12,4 @@ runs/
 *.nsys-rep
 *.ncu-rep
 *.json.gz
+corner/
