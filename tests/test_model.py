@@ -1,28 +1,3 @@
-"""Day 4 tests: Attention + SwiGLU (minitron/layers.py), Block + GPT (minitron/model.py).
-
-Run:  .venv/bin/pytest tests/test_model.py -v
-
-Only the INTERFACE is fixed here; the math is yours.
-
-    minitron/layers.py
-        Attention(cfg: ModelConfig, use_sdpa=False)
-            submodules wq, wk, wv, wo: nn.Linear, bias=False
-            forward(x, positions=None) -> same shape as x      x: (batch, seq, hidden)
-                positions: LongTensor (seq,); None means 0..seq-1
-            use_sdpa=False -> attention math written by hand
-            use_sdpa=True  -> F.scaled_dot_product_attention(..., is_causal=True)
-            KV-head grouping convention (Llama's): query head i reads kv head i // (n_heads // n_kv_heads)
-        SwiGLU(hidden, ffn_hidden)
-            submodules w1, w2, w3: nn.Linear, bias=False
-            forward(x) -> same shape as x
-
-    minitron/model.py
-        Block(cfg, use_sdpa=False)    forward(x, positions=None) -> same shape as x
-        GPT(cfg, use_sdpa=False)      forward(tokens, targets=None) -> (logits, loss)
-            tokens, targets: LongTensor (batch, seq)
-            logits: (batch, seq, vocab_size); loss: scalar mean cross-entropy, or None without targets
-            cfg.tie_embeddings=True -> lm_head shares the embedding weight (one Parameter)
-"""
 import math
 import sys
 from pathlib import Path

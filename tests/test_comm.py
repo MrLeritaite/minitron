@@ -1,27 +1,3 @@
-"""Day 7 tests: hand-written all-reduce (minitron/comm.py).
-
-Run:  pytest tests/test_comm.py -v
-      (each test spawns its own gloo process group on 127.0.0.1, so no torchrun / run.sh needed)
-
-Only the INTERFACE is fixed here; the algorithm is yours.
-
-    minitron/comm.py
-        naive_all_reduce(t: torch.Tensor) -> None | torch.Tensor
-        ring_all_reduce(t: torch.Tensor) -> None | torch.Tensor
-            - called on every rank of the default process group (already initialised)
-            - SUM-reduces `t` across ranks IN PLACE, like dist.all_reduce(t)
-              (returning `t` as well is fine; the test only looks at `t` afterwards)
-            - any shape, any numel (including numel < world_size), float or integer dtypes
-            - world_size == 1 must work (no-op)
-            - point-to-point only: dist.send / recv / isend / irecv / batch_isend_irecv.
-              Calling a built-in collective (all_reduce, reduce, broadcast, reduce_scatter,
-              all_gather, ...) inside your function fails the test.
-
-Exactness: integer inputs, and float inputs whose sums are exact in that dtype ("dyadic":
-small multiples of 1/1024), must match dist.all_reduce bit-for-bit. Generic random floats
-(float32 AND float64) only have to be close: gloo adds the n contributions in its own order,
-and your result may differ in the last bit. Why? -> Derivations section of the W1D7 note.
-"""
 import os
 import socket
 import sys

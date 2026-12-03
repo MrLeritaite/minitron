@@ -1,23 +1,3 @@
-"""Day 3 tests: minitron/config.py and minitron/layers.py.
-
-Run:  .venv/bin/pytest tests/test_layers.py -v
-
-Only the INTERFACE is fixed here; the math is yours.
-
-    minitron/config.py
-        @dataclass ModelConfig(vocab_size, hidden, n_layers, n_heads, n_kv_heads, ffn_hidden,
-                               max_seq_len, rope_theta=10000.0, norm_eps=1e-5, tie_embeddings=False)
-            raises ValueError for head counts that can't work
-
-    minitron/layers.py
-        Embedding(vocab_size, hidden)               forward(token_ids) -> (*ids.shape, hidden)
-        RMSNorm(hidden, eps=1e-5)                   forward(x) -> same shape and dtype as x
-        RoPE(head_dim, max_seq_len, theta=10000.0)  forward(x, positions) -> same shape as x
-            x: (batch, seq, heads, head_dim)   positions: LongTensor (seq,)
-
-The RoPE tests hold for both pairing conventions (interleaved or half-split) — pick one
-and write down which in your notes.
-"""
 import math
 
 import pytest

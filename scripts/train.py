@@ -7,6 +7,7 @@ import time
 from contextlib import nullcontext
 from dataclasses import asdict
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import torch
@@ -15,7 +16,7 @@ from torch.profiler import ProfilerActivity, profile, record_function, schedule
 
 from minitron.config import ModelConfig, TrainConfig, tiny_preset
 from minitron.data import CharDataset
-from minitron.dp import NaiveDDP
+from minitron.dp import NaiveDDP, OverlapDDP
 from minitron.model import GPT
 
 GOLDEN_DIR = Path("tests/golden")
@@ -58,8 +59,10 @@ def train(
     tc: TrainConfig,
     ds: CharDataset,
     profile_steps: bool = False,
-    allreduce="torch",
+    allreduce: Literal["torch", "ring"] = "torch",
+    ddp: Literal["naive", "overlap"] = "naive",
 ) -> tuple[list[float], dict[str, torch.Tensor]]:
+    assert ddp in ("naive", "overlap"), f"unknown ddp={ddp!r}"
     set_determinism(tc.seed)  # before GPT(): the seed decides the init weights
     model = GPT(mc)
     is_ddp = dist.is_initialized()
@@ -76,7 +79,10 @@ def train(
     ), "batch size must be divisible by the world size"
 
     if is_ddp:
-        ddp = NaiveDDP(model, allreduce)
+        if ddp == "overlap":
+            dp_model = OverlapDDP(model)
+        else:
+            dp_model = NaiveDDP(model, allreduce)
 
     model.train()
     opt = build_optimizer(model, tc)
@@ -115,7 +121,14 @@ def train(
                 loss.backward()
 
             if is_ddp:
-                ddp.all_reduce_grads()
+                if ddp == "overlap":
+                    dp_model.finish_grad_sync()
+                    if step == 0 and rank == 0:
+                        print("hook order (step 0):")
+                        for i, name in enumerate(dp_model.last_hook_order):
+                            print(f"  {i:2d} {name}")
+                else:
+                    dp_model.all_reduce_grads()
                 loss_ddp = loss.detach().clone()
 
                 dist.all_reduce(loss_ddp)
@@ -180,6 +193,12 @@ def main() -> None:
         default="torch",
         help="gradient all-reduce used by NaiveDDP (only matters when DP > 1)",
     )
+    p.add_argument(
+        "--ddp",
+        choices=["naive", "overlap"],
+        default="naive",
+        help="DP wrapper: naive (all-reduce after backward) or overlap (hooks during backward)",
+    )
     args = p.parse_args()
 
     # torchrun sets WORLD_SIZE/RANK/MASTER_ADDR/...: only then are we a DP run
@@ -200,13 +219,16 @@ def _main(args: argparse.Namespace) -> None:
     mc, tc = tiny_preset(ds.vocab_size)
 
     losses, grads_step1 = train(
-        mc, tc, ds, profile_steps=args.profile, allreduce=args.allreduce
+        mc, tc, ds, profile_steps=args.profile, allreduce=args.allreduce, ddp=args.ddp
     )
     if rank == 0:
-        print(f"DP={world_size} ({args.allreduce}) | loss {losses[0]:.4f} -> {losses[-1]:.4f}")
+        print(
+            f"DP={world_size} ({args.ddp}, {args.allreduce}) | "
+            f"loss {losses[0]:.4f} -> {losses[-1]:.4f}"
+        )
 
     if args.check:
-        losses2, grads2 = train(mc, tc, ds, allreduce=args.allreduce)
+        losses2, grads2 = train(mc, tc, ds, allreduce=args.allreduce, ddp=args.ddp)
         same_loss = torch.equal(torch.tensor(losses), torch.tensor(losses2))
         same_grad = all(torch.equal(grads_step1[n], grads2[n]) for n in grads_step1)
         if rank == 0:
@@ -217,7 +239,9 @@ def _main(args: argparse.Namespace) -> None:
 
     if args.save_golden:
         # golden = the single-device reference; a DP>1 run is only close to it, never the source
-        assert world_size == 1, "--save-golden is only allowed for the single-device run"
+        assert (
+            world_size == 1
+        ), "--save-golden is only allowed for the single-device run"
         save_golden(mc, tc, losses, grads_step1)
 
 

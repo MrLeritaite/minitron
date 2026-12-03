@@ -1,24 +1,3 @@
-"""Day 2 tests for scripts/memory_calc.py.
-
-Run:  .venv/bin/pytest tests/test_memory_calc.py -v
-
-Only the INTERFACE is fixed here; every formula is yours to derive. Units: bytes, GB = 1e9.
-
-    ModelSpec(n_layers, hidden, n_heads, vocab_size, ffn_hidden=None, n_kv_heads=None,
-              arch="gpt2" | "llama", tied_embeddings=False, max_seq_len=0)
-        arch="gpt2"  -> the GPT-2 architecture (as in HF `gpt2`)
-        arch="llama" -> the Llama architecture (as in HF Llama-2 / Llama-3)
-
-    count_params(spec)                  -> dict: embedding, attention, mlp, norm, lm_head, total
-    state_memory_bytes(n_params)        -> dict: weights, grads, master, adam_m, adam_v, total
-                                           (bf16 mixed precision + Adam, as in the Playbook)
-    activation_memory_bytes(spec, seq_len, batch_size, flash=False) -> bytes
-    training_flops(n_params, tokens)    -> FLOPs
-    gpu_hours(flops, peak_tflops, mfu)  -> GPU-hours
-    fits(spec, seq_len, batch_size, gpu_mem_gb, flash=False) -> bool
-
-Expected numbers are published parameter counts or values derived from the readings.
-"""
 import subprocess
 import sys
 from pathlib import Path

@@ -1,40 +1,3 @@
-"""W2D1 tests: naive data parallelism (minitron/dp.py + the DP path in scripts/train.py).
-
-Run:  pytest tests/test_dp.py -v
-      (each test spawns its own gloo process group on 127.0.0.1, so no torchrun / run.sh needed;
-       the full-training tests take ~10-30 s each on CPU)
-
-Only the INTERFACE is fixed here; the implementation is yours.
-
-    minitron/dp.py
-        NaiveDDP(model: nn.Module, allreduce: str = "torch")      allreduce in {"torch", "ring"}
-            __init__: makes every parameter of `model` equal to rank 0's, IN PLACE
-                      (the wrapped model's own Parameters are updated; no copies)
-            forward(*args, **kwargs) -> whatever model(*args, **kwargs) returns
-            all_reduce_grads()
-                call after loss.backward(): afterwards every p.grad holds the AVERAGE of
-                that grad over all ranks, identical on every rank
-                allreduce="torch" -> dist.all_reduce
-                allreduce="ring"  -> your minitron.comm.ring_all_reduce
-                                     (calling dist.all_reduce in ring mode fails the test)
-
-    scripts/train.py
-        train(mc, tc, ds, profile_steps=False, allreduce="torch") -> (losses, grads_step1)
-            - no process group initialised  -> plain single-device run (DP=1)
-            - default process group initialised -> DP over dist.get_world_size() ranks
-            - tc.batch_size is the GLOBAL batch; a world size that doesn't divide it must raise
-              (AssertionError or ValueError) on every rank
-            - each step, rank r runs ONE forward on its contiguous block of rows of
-              ds.get_batch(step, tc.batch_size, ...): blocks in rank order == the global batch
-            - losses: list[float], one per step, the loss of the GLOBAL batch, identical on all ranks
-            - grads_step1: {name: grad} after step 0's all-reduce (before clipping), keyed by the
-              SAME names as tests/golden/grads_step1.pt (no wrapper prefix like "module.")
-
-Tolerances (why only "close" for DP>1? -> Derivations section of the W2D1 note):
-    DP=1:          losses and step-1 grads bit-identical to golden
-    DP=2, 4:       step-1 grads atol 1e-6, losses max |diff| < 1e-5
-    ring vs torch: same tolerances as above
-"""
 import json
 import os
 import socket
@@ -343,3 +306,271 @@ def _bad_world_worker(rank, world_size, port):
 
 def test_world_size_must_divide_global_batch():
     _spawn(_bad_world_worker, 3)  # 8 % 3 != 0
+
+
+# ============================================================ W2D3: OverlapDDP
+def _tiny_gpt_cfg(seed, tie=False):
+    from minitron.config import ModelConfig
+    from minitron.model import GPT
+
+    torch.manual_seed(seed)
+    cfg = ModelConfig(
+        vocab_size=17, hidden=32, n_layers=2, n_heads=4, n_kv_heads=2,
+        ffn_hidden=64, max_seq_len=16, tie_embeddings=tie,
+    )
+    return GPT(cfg)
+
+
+def _local_batch(step, rank):
+    g = torch.Generator().manual_seed(10_000 * step + rank)  # different data on every rank
+    tok = torch.randint(0, 17, (2, 16), generator=g)
+    tgt = torch.randint(0, 17, (2, 16), generator=g)
+    return tok, tgt
+
+
+class _AllReduceSpy:
+    """Records every dist.all_reduce call: (tensor, async_op). Still performs the real call."""
+
+    def __enter__(self):
+        self.saved = dist.all_reduce
+        self.calls = []
+
+        def spy(tensor, *a, **k):
+            async_op = k.get("async_op", a[2] if len(a) > 2 else False)
+            self.calls.append((tensor, bool(async_op)))
+            return self.saved(tensor, *a, **k)
+
+        dist.all_reduce = spy
+        return self
+
+    def __exit__(self, *exc):
+        dist.all_reduce = self.saved
+        return False
+
+
+def _names_of(calls, model):
+    """Map each all-reduced tensor to the name of the parameter whose .grad it is."""
+    by_ptr = {p.grad.data_ptr(): n for n, p in model.named_parameters() if p.grad is not None}
+    return [by_ptr.get(t.data_ptr(), "<not a param grad>") for t, _ in calls]
+
+
+def _overlap_init_worker(rank, world_size, port):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import OverlapDDP
+
+        model = _tiny_gpt_cfg(seed=100 + rank)
+        params_before = list(model.parameters())
+        ptrs = [p.data_ptr() for p in params_before]
+        ddp = OverlapDDP(model)
+        assert all(a is b for a, b in zip(params_before, model.parameters())), "no param copies"
+        assert [p.data_ptr() for p in model.parameters()] == ptrs, "params updated in place"
+        reference = _tiny_gpt_cfg(seed=100)
+        for (n, p), r in zip(model.named_parameters(), reference.parameters()):
+            assert torch.equal(p.detach(), r.detach()), f"rank {rank}: {n} != rank 0's after __init__"
+
+        tok, tgt = _local_batch(0, 0)
+        logits_ddp, loss_ddp = ddp(tok, tgt)
+        logits_ref, loss_ref = model(tok, tgt)
+        assert torch.equal(logits_ddp, logits_ref) and torch.equal(loss_ddp, loss_ref)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_overlap_init_syncs_params_and_forward_passes_through(world_size):
+    _spawn(_overlap_init_worker, world_size)
+
+
+def _overlap_vs_naive_worker(rank, world_size, port, tie):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import NaiveDDP, OverlapDDP
+
+        m_naive, m_over = _tiny_gpt_cfg(seed=0, tie=tie), _tiny_gpt_cfg(seed=0, tie=tie)
+        naive, over = NaiveDDP(m_naive), OverlapDDP(m_over)
+        opt_naive = torch.optim.AdamW(m_naive.parameters(), lr=1e-2)
+        opt_over = torch.optim.AdamW(m_over.parameters(), lr=1e-2)
+
+        for step in range(4):
+            tok, tgt = _local_batch(step, rank)
+
+            _, loss_n = naive(tok, tgt)
+            loss_n.backward()
+            naive.all_reduce_grads()
+
+            _, loss_o = over(tok, tgt)
+            loss_o.backward()
+            over.finish_grad_sync()
+
+            assert torch.equal(loss_n, loss_o), f"rank {rank} step {step}: local losses differ"
+            for (n, pn), po in zip(m_naive.named_parameters(), m_over.parameters()):
+                assert torch.equal(pn.grad, po.grad), (
+                    f"rank {rank} step {step} tie={tie}: {n} grad differs from NaiveDDP "
+                    f"(max |diff| {(pn.grad - po.grad).abs().max().item():.3e})"
+                )
+
+            for opt in (opt_naive, opt_over):
+                opt.step()
+                opt.zero_grad(set_to_none=True)
+
+        for (n, pn), po in zip(m_naive.named_parameters(), m_over.parameters()):
+            assert torch.equal(pn, po), f"rank {rank}: {n} differs from NaiveDDP after 4 steps"
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("tie", [False, True])
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_overlap_grads_bit_identical_to_naive(world_size, tie):
+    _spawn(_overlap_vs_naive_worker, world_size, tie)
+
+
+def _overlap_launch_worker(rank, world_size, port, tie):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import OverlapDDP
+
+        model = _tiny_gpt_cfg(seed=0, tie=tie)
+        ddp = OverlapDDP(model)
+        trainable = [n for n, p in model.named_parameters() if p.requires_grad]
+
+        for step in range(3):
+            tok, tgt = _local_batch(step, rank)
+            with _AllReduceSpy() as spy:
+                _, loss = ddp(tok, tgt)
+                assert spy.calls == [], f"step {step}: all-reduce issued during forward"
+
+                loss.backward()
+                names = _names_of(spy.calls, model)
+                n_after_backward = len(spy.calls)
+
+                ddp.finish_grad_sync()
+                assert len(spy.calls) == n_after_backward, (
+                    "finish_grad_sync() must only wait, not issue all-reduces"
+                )
+
+            assert "<not a param grad>" not in names, (
+                f"step {step}: an all-reduce was not on a param's .grad: {names}"
+            )
+            assert all(a for _, a in spy.calls), f"step {step}: all-reduces must be async_op=True"
+            dupes = sorted({n for n in names if names.count(n) > 1})
+            assert not dupes, f"step {step} tie={tie}: all-reduced more than once: {dupes}"
+            assert sorted(names) == sorted(trainable), (
+                f"step {step}: missing all-reduce for {sorted(set(trainable) - set(names))}"
+            )
+            # the embedding is the first op of forward -> its grad is the last one ready
+            assert names[-1] == "transformer.wte.weight", f"last launched: {names[-1]}"
+            if not tie:
+                assert names[0] in ("lm_head.weight", "transformer.ln_f.weight"), (
+                    f"first launched: {names[0]} (expected the end of the network)"
+                )
+
+            model.zero_grad(set_to_none=True)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("tie", [False, True])
+def test_overlap_launches_each_allreduce_once_during_backward(tie):
+    _spawn(_overlap_launch_worker, 2, tie)
+
+
+def _overlap_frozen_worker(rank, world_size, port):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import NaiveDDP, OverlapDDP
+
+        model = _tiny_gpt_cfg(seed=0)
+        model.transformer.ln_f.weight.requires_grad_(False)
+        ddp = OverlapDDP(model)
+
+        ref = _tiny_gpt_cfg(seed=0)
+        ref_ddp = NaiveDDP(ref)
+
+        tok, tgt = _local_batch(0, rank)
+        with _AllReduceSpy() as spy:
+            ddp(tok, tgt)[1].backward()
+            names = _names_of(spy.calls, model)
+            ddp.finish_grad_sync()
+        assert "transformer.ln_f.weight" not in names
+        assert model.transformer.ln_f.weight.grad is None
+
+        ref_ddp(tok, tgt)[1].backward()
+        ref_ddp.all_reduce_grads()
+        for (n, p), r in zip(model.named_parameters(), ref.parameters()):
+            if p.requires_grad:
+                assert torch.equal(p.grad, r.grad), f"{n}: differs from NaiveDDP with a frozen param"
+    finally:
+        dist.destroy_process_group()
+
+
+def test_overlap_skips_frozen_params():
+    _spawn(_overlap_frozen_worker, 2)
+
+
+def _overlap_misuse_worker(rank, world_size, port):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import OverlapDDP
+
+        model = _tiny_gpt_cfg(seed=0)
+        ddp = OverlapDDP(model)
+
+        # "forgot backward"
+        with pytest.raises((RuntimeError, AssertionError)):
+            ddp.finish_grad_sync()
+
+        tok, tgt = _local_batch(0, rank)
+        ddp(tok, tgt)[1].backward()
+        ddp.finish_grad_sync()
+
+        # called twice for one backward: the pending list must have been cleared
+        with pytest.raises((RuntimeError, AssertionError)):
+            ddp.finish_grad_sync()
+
+        # and it keeps working on the next step
+        model.zero_grad(set_to_none=True)
+        ddp(tok, tgt)[1].backward()
+        ddp.finish_grad_sync()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_overlap_finish_without_backward_raises():
+    _spawn(_overlap_misuse_worker, 2)
+
+
+def _train_ddp_worker(rank, world_size, port, ddp, out_path):
+    _init(rank, world_size, port)
+    try:
+        import contextlib
+        import io
+
+        from train import train
+
+        ds, mc, tc = _load_ds_and_config()
+        with contextlib.redirect_stdout(io.StringIO()):
+            losses, grads = train(mc, tc, ds, ddp=ddp)
+        if rank == 0:
+            torch.save({"losses": losses, "grads": grads}, out_path)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_train_overlap_bit_identical_to_naive(world_size, tmp_path):
+    res = {}
+    for ddp in ("naive", "overlap"):
+        out = tmp_path / f"dp{world_size}_{ddp}.pt"
+        _spawn(_train_ddp_worker, world_size, ddp, str(out))
+        res[ddp] = torch.load(out)
+
+    naive, over = res["naive"], res["overlap"]
+    assert set(over["grads"]) == set(naive["grads"])
+    for n in naive["grads"]:
+        assert torch.equal(over["grads"][n], naive["grads"][n]), f"DP={world_size}: step-1 grad {n}"
+    assert over["losses"] == naive["losses"], f"DP={world_size}: losses not bit-identical to naive"
+    if world_size == 1:
+        g_losses, _ = _golden()
+        assert over["losses"] == g_losses, "DP=1 overlap must be bit-identical to golden"

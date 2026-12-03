@@ -1,27 +1,3 @@
-"""Day 5 tests: custom autograd.Function Linear (minitron/autograd_ops.py).
-
-Run:  .venv/bin/pytest tests/test_autograd_ops.py -v
-
-Only the INTERFACE is fixed here; the math is yours.
-
-    minitron/autograd_ops.py
-        LinearFn(torch.autograd.Function)
-            LinearFn.apply(x, W, b) -> y
-                x: (..., in_features)   2D (n, in) and 3D (b, s, in) must both work
-                W: (out_features, in_features)      same layout as nn.Linear.weight
-                b: (out_features,) or None
-                y: (..., out_features), same values as F.linear(x, W, b)
-            backward is written by hand and respects ctx.needs_input_grad
-            (no matmul work for an input that doesn't need a grad)
-        MyLinear(in_features, out_features, bias=True)    nn.Module wrapping LinearFn
-            parameters: weight (out, in), bias (out,) or None   (state_dict compatible with nn.Linear)
-            forward(x) -> LinearFn.apply(x, self.weight, self.bias)
-
-    Optional stretch (tests are skipped until it exists):
-        RMSNormFn(torch.autograd.Function)
-            RMSNormFn.apply(x, weight, eps) -> same values as minitron.layers.RMSNorm
-            backward written by hand; grads for x and weight
-"""
 import pytest
 import torch
 import torch.nn as nn
