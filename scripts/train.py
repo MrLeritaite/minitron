@@ -16,8 +16,10 @@ from torch.profiler import ProfilerActivity, profile, record_function, schedule
 
 from minitron.config import ModelConfig, TrainConfig, tiny_preset
 from minitron.data import CharDataset
-from minitron.dp import NaiveDDP, OverlapDDP
+from minitron.dp import BucketDDP, NaiveDDP, OverlapDDP
+from minitron.mixed_precision import MixedPrecisionOptimizer, Precision, cast_params
 from minitron.model import GPT
+from minitron.zero import ZeroOptimizer
 
 GOLDEN_DIR = Path("tests/golden")
 TRACE_PATH = Path("runs/trace.json")
@@ -44,13 +46,37 @@ def lr_at(step: int, tc: TrainConfig) -> float:
     return tc.min_lr + coeff * (tc.lr - tc.min_lr)
 
 
-def build_optimizer(model: torch.nn.Module, tc: TrainConfig) -> torch.optim.Optimizer:
+def build_optimizer(
+    model: torch.nn.Module,
+    tc: TrainConfig,
+    precision: Precision = "fp32",
+    all_reduce_grads: bool = False,
+    zero_stage: int = 0,
+    bucket_cap_mb: float = 1.0,
+) -> torch.optim.Optimizer | MixedPrecisionOptimizer | ZeroOptimizer:
     decay = [p for p in model.parameters() if p.requires_grad and p.dim() >= 2]
     no_decay = [p for p in model.parameters() if p.requires_grad and p.dim() < 2]
     groups = [
         {"params": decay, "weight_decay": tc.weight_decay},
         {"params": no_decay, "weight_decay": 0.0},
     ]
+    if zero_stage > 0:
+        assert precision != "bf16-pure", "ZeRO keeps fp32 masters: use --precision fp32 or bf16"
+        # flat fp32 master + m + v for my 1/N slice only; casts to bf16 itself if asked
+        return ZeroOptimizer(
+            model, groups, stage=zero_stage,
+            dtype=torch.bfloat16 if precision == "bf16" else None,
+            grad_clip=tc.grad_clip, lr=tc.lr, betas=tc.betas, eps=tc.eps,
+            bucket_cap_mb=bucket_cap_mb,
+        )
+    if precision == "bf16":
+        # casts the model to bf16 itself, after taking the fp32 masters
+        return MixedPrecisionOptimizer(
+            model, torch.optim.AdamW, groups, grad_clip=tc.grad_clip,
+            all_reduce_grads=all_reduce_grads, lr=tc.lr, betas=tc.betas, eps=tc.eps,
+        )
+    if precision == "bf16-pure":
+        cast_params(model, torch.bfloat16)  # the control: AdamW (and m, v) straight on bf16
     return torch.optim.AdamW(groups, lr=tc.lr, betas=tc.betas, eps=tc.eps)
 
 
@@ -60,9 +86,14 @@ def train(
     ds: CharDataset,
     profile_steps: bool = False,
     allreduce: Literal["torch", "ring"] = "torch",
-    ddp: Literal["naive", "overlap"] = "naive",
+    ddp: Literal["naive", "overlap", "bucket"] = "naive",
+    bucket_cap_mb: float = 1.0,
+    grad_accum: int = 1,
+    precision: Precision = "fp32",
+    zero_stage: int = 0,
 ) -> tuple[list[float], dict[str, torch.Tensor]]:
-    assert ddp in ("naive", "overlap"), f"unknown ddp={ddp!r}"
+    assert ddp in ("naive", "overlap", "bucket"), f"unknown ddp={ddp!r}"
+    assert precision in ("fp32", "bf16", "bf16-pure"), f"unknown precision={precision!r}"
     set_determinism(tc.seed)  # before GPT(): the seed decides the init weights
     model = GPT(mc)
     is_ddp = dist.is_initialized()
@@ -77,15 +108,36 @@ def train(
     assert (
         tc.batch_size % world_size == 0
     ), "batch size must be divisible by the world size"
+    # global batch = world_size * micro_batch * grad_accum
+    assert (
+        rows_per_rank % grad_accum == 0
+    ), "batch size must be divisible by world size * grad_accum"
+    assert not (
+        is_ddp and ddp == "overlap" and grad_accum > 1
+    ), "OverlapDDP has no no_sync(): use ddp='naive' or 'bucket' with grad_accum > 1"
+    micro_batch = rows_per_rank // grad_accum
 
-    if is_ddp:
+    # before the DDP wrap: bf16 casts the params, and BucketDDP sizes its buffers from their dtype
+    # bf16 + naive: the optimizer all-reduces the fp32 master grads instead of NaiveDDP
+    mp = precision == "bf16"
+    mp_reduce = mp and is_ddp and ddp == "naive" and zero_stage == 0
+    opt = build_optimizer(
+        model, tc, precision, all_reduce_grads=mp_reduce, zero_stage=zero_stage,
+        bucket_cap_mb=bucket_cap_mb,
+    )
+    # ZeRO-2/3 do their own grad sync (reduce-scatter per bucket / per unit): no DDP wrapper
+    zero_sync = zero_stage >= 2  # the optimizer reduce-scatters the grads itself
+    owns_clip = mp or zero_stage > 0  # these optimizers clip inside step() and return the norm
+
+    if is_ddp and not zero_sync:
         if ddp == "overlap":
             dp_model = OverlapDDP(model)
+        elif ddp == "bucket":
+            dp_model = BucketDDP(model, bucket_cap_mb=bucket_cap_mb)
         else:
             dp_model = NaiveDDP(model, allreduce)
 
     model.train()
-    opt = build_optimizer(model, tc)
 
     losses: list[float] = []
     grads_step1: dict[str, torch.Tensor] = {}
@@ -115,19 +167,42 @@ def train(
             for g in opt.param_groups:
                 g["lr"] = lr
 
-            with record_function("forward"):
-                _, loss = model(x, y)
-            with record_function("backward"):
-                loss.backward()
+            # rank r owns rows [r*rows_per_rank, (r+1)*rows_per_rank) of the global batch,
+            # micro-batch k is the k-th block of micro_batch rows inside that slice
+            micro_losses = []
+            for k in range(grad_accum):
+                xk = x[k * micro_batch : (k + 1) * micro_batch]
+                yk = y[k * micro_batch : (k + 1) * micro_batch]
+                last = k == grad_accum - 1
+                if zero_sync and not last:
+                    sync = opt.no_sync()
+                elif is_ddp and ddp == "bucket" and not last:
+                    sync = dp_model.no_sync()
+                else:
+                    sync = nullcontext()
+                with sync:
+                    with record_function("forward"):
+                        _, loss = model(xk, yk)
+                        loss = loss / grad_accum
+                    with record_function("backward"):
+                        loss.backward()
+                micro_losses.append(loss.detach())
+            loss = torch.stack(micro_losses).sum()
 
+            if zero_sync:
+                opt.finish_grad_sync()  # after this only my grad shard exists, p.grad is None
             if is_ddp:
-                if ddp == "overlap":
+                if zero_sync:
+                    pass
+                elif ddp == "overlap":
                     dp_model.finish_grad_sync()
                     if step == 0 and rank == 0:
                         print("hook order (step 0):")
                         for i, name in enumerate(dp_model.last_hook_order):
                             print(f"  {i:2d} {name}")
-                else:
+                elif ddp == "bucket":
+                    dp_model.finish_grad_sync()  # bf16 run: reduced in bf16, half the bytes
+                elif not mp_reduce:
                     dp_model.all_reduce_grads()
                 loss_ddp = loss.detach().clone()
 
@@ -136,17 +211,31 @@ def train(
                 loss = loss_ddp
 
             if step == 0:
-                grads_step1 = {
-                    n: p.grad.detach().clone() for n, p in model.named_parameters()
-                }
+                if zero_sync:  # only grad shards are left: re-gather them (an extra all-gather)
+                    full = opt.full_grads()
+                    grads_step1 = {n: full[id(p)] for n, p in model.named_parameters()}
+                else:
+                    grads_step1 = {
+                        n: p.grad.detach().clone() for n, p in model.named_parameters()
+                    }
 
             with record_function("optimizer"):
                 # returns the total norm BEFORE clipping: that's the one worth logging
-                grad_norm = torch.nn.utils.clip_grad_norm_(
-                    model.parameters(), tc.grad_clip
-                )
-                opt.step()
-                opt.zero_grad(set_to_none=True)
+                if owns_clip:
+                    grad_norm = opt.step()  # clips on the fp32 (master) grads
+                else:
+                    grad_norm = torch.nn.utils.clip_grad_norm_(
+                        model.parameters(), tc.grad_clip
+                    )
+                    opt.step()
+                if zero_sync:
+                    opt.zero_grad()
+                elif is_ddp and ddp == "bucket":
+                    if owns_clip:
+                        opt.zero_grad(set_to_none=False)  # drops the master grads
+                    dp_model.zero_grad()  # in place: p.grad must stay a view into the buckets
+                else:
+                    opt.zero_grad(set_to_none=True)
 
             losses.append(loss.item())
             dt = time.perf_counter() - t0
@@ -195,9 +284,24 @@ def main() -> None:
     )
     p.add_argument(
         "--ddp",
-        choices=["naive", "overlap"],
+        choices=["naive", "overlap", "bucket"],
         default="naive",
-        help="DP wrapper: naive (all-reduce after backward) or overlap (hooks during backward)",
+        help="DP wrapper: naive (all-reduce after backward), overlap (per-param hooks), "
+        "bucket (size-capped buckets)",
+    )
+    p.add_argument("--bucket-cap-mb", type=float, default=1.0, help="BucketDDP bucket size cap")
+    p.add_argument("--grad-accum", type=int, default=1, help="micro-batches per optimizer step")
+    p.add_argument(
+        "--precision",
+        choices=["fp32", "bf16", "bf16-pure"],
+        default="fp32",
+        help="fp32 | bf16 (bf16 params/grads + fp32 masters) | bf16-pure (no masters, control)",
+    )
+    p.add_argument(
+        "--zero-stage", type=int, choices=[0, 1, 2, 3], default=0,
+        help="0 = plain optimizer, 1 = ZeRO-1 (optimizer states sharded across DP ranks), "
+        "2 = ZeRO-2 (+ grads reduce-scattered, only my shard kept), "
+        "3 = ZeRO-3 (+ params sharded, gathered per unit in forward/backward)",
     )
     args = p.parse_args()
 
@@ -219,16 +323,23 @@ def _main(args: argparse.Namespace) -> None:
     mc, tc = tiny_preset(ds.vocab_size)
 
     losses, grads_step1 = train(
-        mc, tc, ds, profile_steps=args.profile, allreduce=args.allreduce, ddp=args.ddp
+        mc, tc, ds, profile_steps=args.profile, allreduce=args.allreduce, ddp=args.ddp,
+        bucket_cap_mb=args.bucket_cap_mb, grad_accum=args.grad_accum, precision=args.precision,
+        zero_stage=args.zero_stage,
     )
     if rank == 0:
         print(
-            f"DP={world_size} ({args.ddp}, {args.allreduce}) | "
+            f"DP={world_size} ({args.ddp}, {args.allreduce}, {args.precision}, "
+            f"zero={args.zero_stage}) | "
             f"loss {losses[0]:.4f} -> {losses[-1]:.4f}"
         )
 
     if args.check:
-        losses2, grads2 = train(mc, tc, ds, allreduce=args.allreduce, ddp=args.ddp)
+        losses2, grads2 = train(
+            mc, tc, ds, allreduce=args.allreduce, ddp=args.ddp,
+            bucket_cap_mb=args.bucket_cap_mb, grad_accum=args.grad_accum,
+            precision=args.precision, zero_stage=args.zero_stage,
+        )
         same_loss = torch.equal(torch.tensor(losses), torch.tensor(losses2))
         same_grad = all(torch.equal(grads_step1[n], grads2[n]) for n in grads_step1)
         if rank == 0:
@@ -242,6 +353,8 @@ def _main(args: argparse.Namespace) -> None:
         assert (
             world_size == 1
         ), "--save-golden is only allowed for the single-device run"
+        assert args.precision == "fp32", "the golden reference is the fp32 run"
+        assert args.zero_stage == 0, "the golden reference uses torch.optim.AdamW"
         save_golden(mc, tc, losses, grads_step1)
 
 

@@ -97,3 +97,56 @@ def fits(spec: ModelSpec, seq_len: int, batch_size: int, gpu_mem_gb: float, flas
     state = state_memory_bytes(count_params(spec)["total"])["total"]
     activations = activation_memory_bytes(spec, seq_len, batch_size, flash=flash)
     return state + activations <= gpu_mem_gb * GB
+
+
+def zero_memory_bytes(total_params: int, dp: int = 1, zero_stage: int = 0, k: int = 12):
+    """Per-GPU bytes for bf16 weights (2) + bf16 grads (2) + K bytes of fp32 optimizer state
+    (master 4 + Adam m 4 + v 4 = 12), with ZeRO stage 0-3 sharding across dp ranks.
+
+    stage 0: nothing sharded  1: optimizer states  2: + grads  3: + weights
+    """
+    if zero_stage not in (0, 1, 2, 3):
+        raise ValueError(f"zero_stage must be 0..3, got {zero_stage}")
+    if dp < 1:
+        raise ValueError(f"dp must be >= 1, got {dp}")
+    weights = 2 * total_params / (dp if zero_stage >= 3 else 1)
+    grads = 2 * total_params / (dp if zero_stage >= 2 else 1)
+    optimizer = k * total_params / (dp if zero_stage >= 1 else 1)
+    return {
+        "weights": weights,
+        "grads": grads,
+        "optimizer": optimizer,
+        "total": weights + grads + optimizer,
+    }
+
+
+PRESETS = {
+    "gpt2-small": ModelSpec(n_layers=12, hidden=768, n_heads=12, vocab_size=50257,
+                            arch="gpt2", tied_embeddings=True, max_seq_len=1024),
+    "llama2-7b": ModelSpec(n_layers=32, hidden=4096, n_heads=32, vocab_size=32000,
+                           ffn_hidden=11008, arch="llama"),
+    "llama2-70b": ModelSpec(n_layers=80, hidden=8192, n_heads=64, n_kv_heads=8,
+                            vocab_size=32000, ffn_hidden=28672, arch="llama"),
+    "llama3-8b": ModelSpec(n_layers=32, hidden=4096, n_heads=32, n_kv_heads=8,
+                           vocab_size=128256, ffn_hidden=14336, arch="llama"),
+}
+
+
+def main(argv=None) -> None:
+    import argparse
+
+    p = argparse.ArgumentParser(description="Per-GPU model-state memory under DP + ZeRO")
+    p.add_argument("--model", choices=sorted(PRESETS), default="llama2-7b")
+    p.add_argument("--dp", type=int, default=1, help="data-parallel degree N")
+    p.add_argument("--zero-stage", type=int, choices=[0, 1, 2, 3], default=0)
+    args = p.parse_args(argv)
+
+    psi = count_params(PRESETS[args.model])["total"]
+    m = zero_memory_bytes(psi, args.dp, args.zero_stage)
+    print(f"{args.model}: {psi:,} params | DP={args.dp} ZeRO-{args.zero_stage} | per GPU:")
+    for key in ("weights", "grads", "optimizer", "total"):
+        print(f"  {key:<10} {m[key] / GB:8.2f} GB")
+
+
+if __name__ == "__main__":
+    main()

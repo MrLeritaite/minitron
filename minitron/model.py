@@ -54,5 +54,8 @@ class GPT(nn.Module):
 
         loss = None
         if targets is not None:
-            loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1))
+            # CE in fp32: log-softmax over V in bf16 loses the small probabilities
+            loss = F.cross_entropy(
+                logits.float().reshape(-1, logits.size(-1)), targets.reshape(-1)
+            )
         return logits, loss

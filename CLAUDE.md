@@ -22,7 +22,7 @@ Main reading: The Ultra-Scale Playbook (huggingface.co/spaces/nanotron/ultrascal
 ## Where things are
 - Tracker (main): Google Sheet https://docs.google.com/spreadsheets/d/1aK8NVGs_Fu5sVhdAuzRlBzI15Mx3HVdb9SO4AvZvecY
   (Daily Plan tab: Read / Derive / Build / Done when per day). Plan source: `~/minitron/` (build_tracker.py, schedule.json).
-- Daily notes + detailed build specs: Obsidian `~/Desktop/Obsidian-Notes/Zettelkasten/minitron/Week N/WnDm <date> <phase>.md`
+- Daily notes + detailed build specs: Obsidian `~/Sync/Research/Zettelkasten/minitron/Week N/WnDm <date> <phase>.md`
   (one page per day; the "🎯 Build spec" section says exactly what to build for that day).
 - Repo layout: `minitron/` framework · `scripts/` entrypoints · `tests/` · `notes/` · `refs/` reference repos
   (picotron, nanotron, Megatron-LM, nanoGPT; git-ignored; read them only after my own attempt) · `drills/` (has its own CLAUDE.md).

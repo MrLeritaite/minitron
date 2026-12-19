@@ -574,3 +574,492 @@ def test_train_overlap_bit_identical_to_naive(world_size, tmp_path):
     if world_size == 1:
         g_losses, _ = _golden()
         assert over["losses"] == g_losses, "DP=1 overlap must be bit-identical to golden"
+
+
+# ============================================================ W2D4: BucketDDP
+TINY_CAP = 1e-9  # smaller than any param -> one param per bucket
+INF_CAP = float("inf")  # everything in one bucket
+
+
+def _buffer_index(ddp, t):
+    """Index of the bucket buffer whose storage contains tensor t, else None."""
+    for i, buf in enumerate(ddp.grad_buffers):
+        lo = buf.data_ptr()
+        hi = lo + buf.numel() * buf.element_size()
+        if lo <= t.data_ptr() and t.data_ptr() + t.numel() * t.element_size() <= hi:
+            return i
+    return None
+
+
+def _assert_grads_in_buffers(ddp, model, tag):
+    for n, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        assert p.grad is not None, f"{tag}: {n}.grad is None"
+        assert _buffer_index(ddp, p.grad) is not None, f"{tag}: {n}.grad is not inside a bucket buffer"
+
+
+def _bucket_layout_worker(rank, world_size, port, cap, tie):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import BucketDDP
+
+        model = _tiny_gpt_cfg(seed=100 + rank, tie=tie)
+        params_before = list(model.parameters())
+        ptrs = [p.data_ptr() for p in params_before]
+        ddp = BucketDDP(model, bucket_cap_mb=cap)
+
+        assert all(a is b for a, b in zip(params_before, model.parameters())), "no param copies"
+        assert [p.data_ptr() for p in model.parameters()] == ptrs, "params updated in place"
+        reference = _tiny_gpt_cfg(seed=100, tie=tie)
+        for (n, p), r in zip(model.named_parameters(), reference.parameters()):
+            assert torch.equal(p.detach(), r.detach()), f"rank {rank}: {n} != rank 0's after __init__"
+
+        # p.grad must already be a (zero) view into a buffer, before any backward
+        _assert_grads_in_buffers(ddp, model, "after __init__")
+        for n, p in model.named_parameters():
+            assert torch.count_nonzero(p.grad) == 0, f"{n}: grad not zero after __init__"
+
+        trainable = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
+        assert ddp.n_buckets == len(ddp.grad_buffers)
+        assert sum(b.numel() for b in ddp.grad_buffers) == sum(p.numel() for _, p in trainable), (
+            "buffers must hold exactly the trainable params' grads (no extra, no missing)"
+        )
+
+        # reverse registration order: walking params backwards, the bucket index never decreases
+        # and the grads are laid out back to back inside each buffer
+        idx = [_buffer_index(ddp, p.grad) for _, p in reversed(trainable)]
+        assert idx == sorted(idx), f"buckets not packed in reverse registration order: {idx}"
+        assert idx[0] == 0 and idx[-1] == ddp.n_buckets - 1
+        for b, buf in enumerate(ddp.grad_buffers):
+            members = [p for (_, p), i in zip(reversed(trainable), idx) if i == b]
+            off = 0
+            for p in members:
+                assert p.grad.data_ptr() == buf.data_ptr() + off * buf.element_size()
+                off += p.numel()
+            nbytes = buf.numel() * buf.element_size()
+            assert len(members) == 1 or nbytes <= cap * 2**20, (
+                f"bucket {b} holds {len(members)} params / {nbytes} B > cap {cap} MB"
+            )
+
+        if cap == TINY_CAP:
+            assert ddp.n_buckets == len(trainable)
+        if cap == INF_CAP:
+            assert ddp.n_buckets == 1
+
+        tok, tgt = _local_batch(0, 0)
+        logits_ddp, loss_ddp = ddp(tok, tgt)
+        logits_ref, loss_ref = model(tok, tgt)
+        assert torch.equal(logits_ddp, logits_ref) and torch.equal(loss_ddp, loss_ref)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("tie", [False, True])
+@pytest.mark.parametrize("cap", [TINY_CAP, 0.01, INF_CAP])
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_bucket_layout(world_size, cap, tie):
+    _spawn(_bucket_layout_worker, world_size, cap, tie)
+
+
+def _bucket_vs_naive_worker(rank, world_size, port, cap, tie):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import BucketDDP, NaiveDDP
+
+        m_naive, m_buck = _tiny_gpt_cfg(seed=0, tie=tie), _tiny_gpt_cfg(seed=0, tie=tie)
+        naive, buck = NaiveDDP(m_naive), BucketDDP(m_buck, bucket_cap_mb=cap)
+        opt_naive = torch.optim.AdamW(m_naive.parameters(), lr=1e-2)
+        opt_buck = torch.optim.AdamW(m_buck.parameters(), lr=1e-2)
+        buf_ptrs = [b.data_ptr() for b in buck.grad_buffers]
+
+        for step in range(4):
+            tok, tgt = _local_batch(step, rank)
+
+            _, loss_n = naive(tok, tgt)
+            loss_n.backward()
+            naive.all_reduce_grads()
+
+            _, loss_b = buck(tok, tgt)
+            loss_b.backward()
+            _assert_grads_in_buffers(buck, m_buck, f"step {step} after backward")
+            buck.finish_grad_sync()
+
+            # DP>2: gloo may sum a big buffer in a different order than per-param tensors,
+            # so the last bits can differ; DP<=2 (a+b commutes) must stay exact
+            if world_size <= 2:
+                assert torch.equal(loss_n, loss_b), f"rank {rank} step {step}: local losses differ"
+            else:
+                torch.testing.assert_close(loss_b, loss_n, rtol=0, atol=1e-5)
+            for (n, pn), pb in zip(m_naive.named_parameters(), m_buck.parameters()):
+                torch.testing.assert_close(
+                    pb.grad, pn.grad, rtol=0, atol=1e-5,
+                    msg=lambda m, n=n: f"rank {rank} step {step} cap={cap} tie={tie}: {n}\n{m}",
+                )
+                if world_size == 1:
+                    assert torch.equal(pb.grad, pn.grad), f"DP=1 step {step}: {n} not bit-identical"
+
+            opt_naive.step()
+            opt_naive.zero_grad(set_to_none=True)
+            opt_buck.step()
+            buck.zero_grad()
+
+            _assert_grads_in_buffers(buck, m_buck, f"step {step} after zero_grad")
+            assert [b.data_ptr() for b in buck.grad_buffers] == buf_ptrs, "buffers were reallocated"
+            for b in buck.grad_buffers:
+                assert torch.count_nonzero(b) == 0, "zero_grad() must zero the buffers"
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("tie", [False, True])
+@pytest.mark.parametrize("cap", [TINY_CAP, 0.01, INF_CAP])
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_bucket_grads_match_naive(world_size, cap, tie):
+    _spawn(_bucket_vs_naive_worker, world_size, cap, tie)
+
+
+def _bucket_launch_worker(rank, world_size, port, cap):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import BucketDDP
+
+        model = _tiny_gpt_cfg(seed=0)
+        ddp = BucketDDP(model, bucket_cap_mb=cap)
+        buf_ptrs = [b.data_ptr() for b in ddp.grad_buffers]
+
+        for step in range(3):
+            tok, tgt = _local_batch(step, rank)
+            with _AllReduceSpy() as spy:
+                _, loss = ddp(tok, tgt)
+                assert spy.calls == [], f"step {step}: all-reduce issued during forward"
+                loss.backward()
+                n_after_backward = len(spy.calls)
+                ddp.finish_grad_sync()
+                assert len(spy.calls) == n_after_backward, (
+                    "finish_grad_sync() must only wait, not issue all-reduces"
+                )
+
+            launched = [t.data_ptr() for t, _ in spy.calls]
+            assert all(a for _, a in spy.calls), "bucket all-reduces must be async_op=True"
+            assert len(launched) == ddp.n_buckets, (
+                f"step {step}: {len(launched)} all-reduces for {ddp.n_buckets} buckets"
+            )
+            assert sorted(launched) == sorted(buf_ptrs), "each all-reduce must be on a whole bucket buffer"
+            for t, _ in spy.calls:
+                assert t.numel() == ddp.grad_buffers[buf_ptrs.index(t.data_ptr())].numel()
+            # collectives must be issued in the same bucket order on every rank
+            order = torch.tensor([buf_ptrs.index(ptr) for ptr in launched])
+            for other in _gather(order):
+                assert torch.equal(other, order), f"step {step}: ranks launched buckets in different orders"
+            ddp.zero_grad()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("cap", [TINY_CAP, 0.01, INF_CAP])
+def test_bucket_one_async_allreduce_per_bucket(cap):
+    _spawn(_bucket_launch_worker, 2, cap)
+
+
+def _bucket_frozen_worker(rank, world_size, port):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import BucketDDP, NaiveDDP
+
+        model = _tiny_gpt_cfg(seed=0)
+        model.transformer.ln_f.weight.requires_grad_(False)
+        ddp = BucketDDP(model, bucket_cap_mb=INF_CAP)
+        assert model.transformer.ln_f.weight.grad is None, "frozen params get no bucket slot"
+
+        ref = _tiny_gpt_cfg(seed=0)
+        ref_ddp = NaiveDDP(ref)
+
+        tok, tgt = _local_batch(0, rank)
+        ddp(tok, tgt)[1].backward()
+        ddp.finish_grad_sync()  # must not hang waiting for the frozen param
+        assert model.transformer.ln_f.weight.grad is None
+
+        ref_ddp(tok, tgt)[1].backward()
+        ref_ddp.all_reduce_grads()
+        for (n, p), r in zip(model.named_parameters(), ref.parameters()):
+            if p.requires_grad:
+                torch.testing.assert_close(p.grad, r.grad, rtol=0, atol=1e-6)
+    finally:
+        dist.destroy_process_group()
+
+
+def test_bucket_skips_frozen_params():
+    _spawn(_bucket_frozen_worker, 2)
+
+
+def _bucket_misuse_worker(rank, world_size, port):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import BucketDDP
+
+        model = _tiny_gpt_cfg(seed=0)
+        ddp = BucketDDP(model, bucket_cap_mb=0.01)
+        tok, tgt = _local_batch(0, rank)
+
+        with pytest.raises((RuntimeError, AssertionError)):
+            ddp.finish_grad_sync()  # forgot backward
+
+        ddp(tok, tgt)[1].backward()
+        ddp.finish_grad_sync()
+        with pytest.raises((RuntimeError, AssertionError)):
+            ddp.finish_grad_sync()  # twice for one backward
+
+        # grads set to None break the views: must fail loudly, not silently skip the sync
+        for p in model.parameters():
+            p.grad = None
+        with pytest.raises((RuntimeError, AssertionError)):
+            ddp(tok, tgt)[1].backward()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_bucket_misuse_raises():
+    _spawn(_bucket_misuse_worker, 2)
+
+
+def _train_bucket_worker(rank, world_size, port, cap, out_path):
+    _init(rank, world_size, port)
+    try:
+        import contextlib
+        import io
+
+        from train import train
+
+        ds, mc, tc = _load_ds_and_config()
+        with contextlib.redirect_stdout(io.StringIO()):
+            losses, grads = train(mc, tc, ds, ddp="bucket", bucket_cap_mb=cap)
+        if rank == 0:
+            torch.save({"losses": losses, "grads": grads}, out_path)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("cap", [TINY_CAP, 1.0, INF_CAP])
+@pytest.mark.parametrize("world_size", [1, 2, 4])
+def test_train_bucket_matches_golden(world_size, cap, tmp_path):
+    out = tmp_path / f"dp{world_size}_bucket_{cap}.pt"
+    _spawn(_train_bucket_worker, world_size, cap, str(out))
+    res = torch.load(out)
+    g_losses, g_grads = _golden()
+    tag = f"DP={world_size} bucket cap={cap}"
+    if world_size == 1:
+        for n in g_grads:
+            assert torch.equal(res["grads"][n], g_grads[n]), f"{tag}: step-1 grad {n} not bit-identical"
+        assert res["losses"] == g_losses, f"{tag}: losses not bit-identical to golden"
+    _assert_grads_close(res["grads"], g_grads, tag)
+    _assert_losses_close(res["losses"], g_losses, tag)
+
+
+# ============================================================ W2D5: no_sync + grad accumulation
+def _no_sync_worker(rank, world_size, port, cap, accum):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import BucketDDP, NaiveDDP
+
+        m_ref, m_acc = _tiny_gpt_cfg(seed=0), _tiny_gpt_cfg(seed=0)
+        ref, acc = NaiveDDP(m_ref), BucketDDP(m_acc, bucket_cap_mb=cap)
+        opt_ref = torch.optim.AdamW(m_ref.parameters(), lr=1e-2)
+        opt_acc = torch.optim.AdamW(m_acc.parameters(), lr=1e-2)
+        mbs = 4 // accum
+
+        for step in range(3):
+            g = torch.Generator().manual_seed(10_000 * step + rank)
+            tok = torch.randint(0, 17, (4, 16), generator=g)
+            tgt = torch.randint(0, 17, (4, 16), generator=g)
+
+            # reference: the whole local batch in one backward
+            ref(tok, tgt)[1].backward()
+            ref.all_reduce_grads()
+
+            with _AllReduceSpy() as spy:
+                for k in range(accum):
+                    sl = slice(k * mbs, (k + 1) * mbs)
+                    if k < accum - 1:
+                        with acc.no_sync():
+                            (acc(tok[sl], tgt[sl])[1] / accum).backward()
+                        assert spy.calls == [], f"step {step} micro {k}: all-reduce inside no_sync"
+                        _assert_grads_in_buffers(acc, m_acc, f"step {step} micro {k}")
+                    else:
+                        (acc(tok[sl], tgt[sl])[1] / accum).backward()
+                acc.finish_grad_sync()
+
+            assert len(spy.calls) == acc.n_buckets, (
+                f"step {step}: {len(spy.calls)} all-reduces per optimizer step, "
+                f"expected n_buckets={acc.n_buckets}"
+            )
+            assert all(a for _, a in spy.calls)
+
+            for (n, pr), pa in zip(m_ref.named_parameters(), m_acc.parameters()):
+                torch.testing.assert_close(
+                    pa.grad, pr.grad, rtol=0, atol=1e-5,
+                    msg=lambda m, n=n: f"rank {rank} step {step} accum={accum}: {n}\n{m}",
+                )
+
+            opt_ref.step()
+            opt_ref.zero_grad(set_to_none=True)
+            opt_acc.step()
+            acc.zero_grad()
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("accum", [1, 2, 4])
+@pytest.mark.parametrize("cap", [TINY_CAP, 0.01, INF_CAP])
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_no_sync_accumulates_and_syncs_once_per_step(world_size, cap, accum):
+    _spawn(_no_sync_worker, world_size, cap, accum)
+
+
+def _no_sync_restores_worker(rank, world_size, port):
+    _init(rank, world_size, port)
+    try:
+        from minitron.dp import BucketDDP
+
+        model = _tiny_gpt_cfg(seed=0)
+        ddp = BucketDDP(model, bucket_cap_mb=0.01)
+        tok, tgt = _local_batch(0, rank)
+
+        # an exception inside no_sync must not leave sync switched off
+        with pytest.raises(ZeroDivisionError):
+            with ddp.no_sync():
+                1 / 0
+        with _AllReduceSpy() as spy:
+            ddp(tok, tgt)[1].backward()
+        assert len(spy.calls) == ddp.n_buckets
+        ddp.finish_grad_sync()
+
+        # only no_sync micro-steps and no final synced backward: nothing to finish
+        ddp.zero_grad()
+        with ddp.no_sync():
+            ddp(tok, tgt)[1].backward()
+        with pytest.raises((RuntimeError, AssertionError)):
+            ddp.finish_grad_sync()
+    finally:
+        dist.destroy_process_group()
+
+
+def test_no_sync_restores_sync_and_needs_a_synced_backward():
+    _spawn(_no_sync_restores_worker, 2)
+
+
+def _train_accum_worker(rank, world_size, port, ddp, accum, out_path):
+    _init(rank, world_size, port)
+    try:
+        import contextlib
+        import io
+
+        from minitron.model import GPT
+        from train import train
+
+        seen = []
+        orig_forward = GPT.forward
+
+        def spy(self, tokens, *a, **k):
+            seen.append(tokens.detach().clone())
+            return orig_forward(self, tokens, *a, **k)
+
+        ds, mc, tc = _load_ds_and_config()
+        GPT.forward = spy
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                with _AllReduceSpy() as ar:
+                    losses, grads = train(mc, tc, ds, ddp=ddp, grad_accum=accum)
+        finally:
+            GPT.forward = orig_forward
+
+        mbs = tc.batch_size // (world_size * accum)
+        assert len(seen) == tc.max_steps * accum, f"{len(seen)} forwards for {tc.max_steps}x{accum}"
+        for step in (0, 1, tc.max_steps - 1):
+            full_x, _ = ds.get_batch(step, tc.batch_size, tc.seq_len, tc.seed)
+            micro = seen[step * accum : (step + 1) * accum]
+            for k, mk in enumerate(micro):
+                assert mk.shape == (mbs, tc.seq_len), f"step {step} micro {k}: shape {tuple(mk.shape)}"
+            mine = torch.cat(micro)
+            union = torch.cat(_gather(mine))
+            assert torch.equal(union, full_x), (
+                f"step {step}: (rank, micro-batch) slices don't make up the global batch in order"
+            )
+
+        if ddp == "bucket":
+            # grads: n_buckets per optimizer step; + 1 loss all-reduce per step from train()
+            grad_calls = [t for t, a in ar.calls if a]
+            loss_calls = [t for t, a in ar.calls if not a]
+            assert len(loss_calls) == tc.max_steps, f"{len(loss_calls)} sync all-reduces (loss)"
+            assert len(grad_calls) % tc.max_steps == 0
+            per_step = len(grad_calls) // tc.max_steps
+            buffers_seen = {t.data_ptr() for t in grad_calls}
+            assert per_step == len(buffers_seen), (
+                f"{per_step} grad all-reduces per optimizer step for {len(buffers_seen)} buckets "
+                f"(accum={accum}: no_sync micro-steps must not communicate)"
+            )
+
+        if rank == 0:
+            torch.save({"losses": losses, "grads": grads}, out_path)
+    finally:
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize(
+    "world_size,accum,ddp",
+    [
+        (2, 4, "bucket"),  # DP=2, mbs=1, accum=4
+        (1, 4, "bucket"),  # DP=1, mbs=2, accum=4
+        (4, 2, "bucket"),  # DP=4, mbs=1, accum=2
+        (2, 2, "naive"),
+        (1, 8, "naive"),
+    ],
+)
+def test_train_grad_accum_matches_golden(world_size, accum, ddp, tmp_path):
+    out = tmp_path / f"dp{world_size}_{ddp}_acc{accum}.pt"
+    _spawn(_train_accum_worker, world_size, ddp, accum, str(out))
+    res = torch.load(out)
+    g_losses, g_grads = _golden()
+    tag = f"DP={world_size} {ddp} accum={accum}"
+    _assert_grads_close(res["grads"], g_grads, tag)
+    _assert_losses_close(res["losses"], g_losses, tag)
+
+
+def test_grad_accum_without_process_group_matches_golden():
+    import contextlib
+    import io
+
+    from train import train
+
+    ds, mc, tc = _load_ds_and_config()
+    with contextlib.redirect_stdout(io.StringIO()):
+        losses, grads = train(mc, tc, ds, grad_accum=4)
+    g_losses, g_grads = _golden()
+    _assert_grads_close(grads, g_grads, "no PG accum=4")
+    _assert_losses_close(losses, g_losses, "no PG accum=4")
+
+
+def _bad_accum_worker(rank, world_size, port):
+    _init(rank, world_size, port)
+    try:
+        with pytest.raises((AssertionError, ValueError)):
+            _run_train_kw(grad_accum=3)  # 8 / 2 ranks = 4 rows, 4 % 3 != 0
+        with pytest.raises((AssertionError, ValueError)):
+            _run_train_kw(ddp="overlap", grad_accum=2)  # OverlapDDP has no no_sync
+    finally:
+        dist.destroy_process_group()
+
+
+def _run_train_kw(**kw):
+    import contextlib
+    import io
+
+    from train import train
+
+    ds, mc, tc = _load_ds_and_config()
+    with contextlib.redirect_stdout(io.StringIO()):
+        return train(mc, tc, ds, **kw)
+
+
+def test_grad_accum_must_divide_local_batch():
+    _spawn(_bad_accum_worker, 2)

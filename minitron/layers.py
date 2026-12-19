@@ -134,7 +134,7 @@ class Attention(nn.Module):
             att = q @ torch.transpose(k, -2, -1)
             att /= math.sqrt(hs)
             att = att.masked_fill(self.tril[:, :, :T, :T] == 0, float("-inf"))
-            att = F.softmax(att, dim=-1)
+            att = F.softmax(att.float(), dim=-1).to(v.dtype)  # exp/sum in fp32
             out = att @ v
         z = out.transpose(2, 1)
         out = z.reshape(B, T, self.n_head * hs)
